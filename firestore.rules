@@ -1,0 +1,569 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidWeekId(weekId) {
+      return weekId is string && weekId.size() == 10 && weekId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidDayKey(dayKey) {
+      return dayKey in ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+    }
+
+    function isSquadMember(squadId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid));
+    }
+
+    // Entity Validation Helpers
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'nickname', 'avatarUrl', 'squadId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'nickname', 'avatarUrl', 'squadId',
+          'themeMode', 'accentColor', 'cardDensity', 'fcmToken', 'fcmTokenUpdatedAt', 'bailCount', 'notebookCustomCategories', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.photoURL is string && data.photoURL.size() <= 150000
+        && data.nickname is string && data.nickname.size() <= 20
+        && data.avatarUrl is string && data.avatarUrl.size() <= 150000
+        && data.squadId is string && data.squadId.size() <= 128
+        && (!('themeMode' in data) || data.themeMode in ['obsidian', 'carbon', 'daylight'])
+        && (!('accentColor' in data) || data.accentColor in ['emerald', 'blue', 'crimson', 'volt', 'stealth'])
+        && (!('cardDensity' in data) || data.cardDensity in ['standard', 'compact'])
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 4096))
+        && (!('fcmTokenUpdatedAt' in data) || data.fcmTokenUpdatedAt is timestamp)
+        && (!('bailCount' in data) || (data.bailCount is int && data.bailCount >= 0 && data.bailCount <= 10000))
+        && (!('notebookCustomCategories' in data) || (
+          data.notebookCustomCategories is list &&
+          data.notebookCustomCategories.size() <= 20 &&
+          (data.notebookCustomCategories.size() == 0 || data.notebookCustomCategories[0] is string)
+        ))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidInviteCodeDoc(data, code) {
+      return isValidInviteCode(code)
+        && data.keys().hasAll(['squadId', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['squadId', 'createdBy', 'createdAt'])
+        && isValidId(data.squadId)
+        && data.createdBy == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidSquad(data, squadId) {
+      return data.keys().hasAll([
+          'id', 'name', 'inviteCode', 'createdBy', 'memberIds',
+          'customMuscles', 'templates', 'streakCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'inviteCode', 'createdBy', 'memberIds',
+          'customMuscles', 'templates', 'streakCount', 'createdAt', 'updatedAt'
+        ])
+        && data.id == squadId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 50
+        && isValidInviteCode(data.inviteCode)
+        && isValidId(data.createdBy)
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 4
+        && (data.memberIds.size() == 0 || data.memberIds[0] is string)
+        && data.customMuscles is list && data.customMuscles.size() <= 20
+        && (data.customMuscles.size() == 0 || data.customMuscles[0] is string)
+        && data.templates is list && data.templates.size() <= 12
+        && (data.templates.size() == 0 || data.templates[0] is map)
+        && data.streakCount is int && data.streakCount >= 0 && data.streakCount <= 10000
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSquadMember(data, memberId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'photoURL', 'role', 'liveStatus',
+          'liveStatusDayKey', 'joinedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'role', 'liveStatus',
+          'liveStatusDayKey', 'statusUpdatedAt', 'bailCount', 'fcmToken', 'joinedAt', 'updatedAt', 'inviteCode'
+        ])
+        && data.uid == memberId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.photoURL is string && data.photoURL.size() <= 150000
+        && data.role in ['owner', 'member']
+        && (!('inviteCode' in data) || isValidInviteCode(data.inviteCode))
+        && data.liveStatus in ['idle', 'on_my_way', 'late_10', 'at_gym', 'done']
+        && data.liveStatusDayKey is string && data.liveStatusDayKey.size() <= 10
+        && (!('statusUpdatedAt' in data) || (data.statusUpdatedAt is int && data.statusUpdatedAt >= 0))
+        && (!('bailCount' in data) || (data.bailCount is int && data.bailCount >= 0 && data.bailCount <= 10000))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 4096))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidWeekDoc(data, squadId, weekId) {
+      return data.keys().hasAll(['weekId', 'squadId', 'completedMusclesOverride', 'updatedAt'])
+        && data.keys().hasOnly(['weekId', 'squadId', 'completedMusclesOverride', 'updatedAt'])
+        && data.weekId == weekId
+        && data.squadId == squadId
+        && data.completedMusclesOverride is list && data.completedMusclesOverride.size() <= 25
+        && (data.completedMusclesOverride.size() == 0 || data.completedMusclesOverride[0] is string)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDaySession(data, squadId, weekId, dayKey) {
+      return data.keys().hasAll([
+          'dayKey', 'squadId', 'weekId', 'status', 'muscles', 'time', 'exercises',
+          'proposedBy', 'proposedByName', 'lastActionBy', 'lastActionByName',
+          'note', 'confirmedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'dayKey', 'squadId', 'weekId', 'status', 'muscles', 'time', 'exercises',
+          'proposedBy', 'proposedByName', 'lastActionBy', 'lastActionByName',
+          'note', 'confirmedBy', 'isSolo', 'isRestDay', 'createdAt', 'updatedAt'
+        ])
+        && data.dayKey == dayKey
+        && data.squadId == squadId
+        && data.weekId == weekId
+        && data.status in ['unscheduled', 'proposed', 'counter_proposed', 'locked_in', 'completed']
+        && data.muscles is list && data.muscles.size() <= 15
+        && (data.muscles.size() == 0 || data.muscles[0] is string)
+        && data.time is string && data.time.size() <= 10
+        && data.exercises is list && data.exercises.size() <= 25
+        && (data.exercises.size() == 0 || data.exercises[0] is map)
+        && data.proposedBy is string && data.proposedBy.size() <= 128
+        && data.proposedByName is string && data.proposedByName.size() <= 60
+        && data.lastActionBy == request.auth.uid
+        && data.lastActionByName is string && data.lastActionByName.size() >= 1 && data.lastActionByName.size() <= 60
+        && data.note is string && data.note.size() <= 140
+        && data.confirmedBy is list && data.confirmedBy.size() <= 4
+        && (data.confirmedBy.size() == 0 || data.confirmedBy[0] is string)
+        && (!('isSolo' in data) || data.isSolo is bool)
+        && (!('isRestDay' in data) || data.isRestDay is bool)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidActivityItem(data, squadId, activityId) {
+      return data.keys().hasAll([
+          'id', 'squadId', 'actorId', 'actorName', 'type',
+          'message', 'dayKey', 'readBy', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'squadId', 'actorId', 'actorName', 'type',
+          'message', 'dayKey', 'readBy', 'createdAtMs', 'createdAt'
+        ])
+        && data.id == activityId
+        && data.squadId == squadId
+        && data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 60
+        && data.type in ['proposed', 'counter_proposed', 'locked_in', 'ping', 'nudge', 'completed', 'repeated_week', 'joined_squad', 'bailed']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 240
+        && data.dayKey is string && data.dayKey.size() <= 10
+        && data.readBy is list && data.readBy.size() <= 4
+        && (data.readBy.size() == 0 || data.readBy[0] is string)
+        && data.createdAtMs is int && data.createdAtMs > 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotebookEntry(data, userId, entryId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'category', 'machineName', 'weightKg',
+          'note', 'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'category', 'machineName', 'weightKg', 'previousWeight', 'weightHistory',
+          'reps', 'seat', 'note', 'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.id == entryId
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 30
+        && data.machineName is string && data.machineName.size() >= 1 && data.machineName.size() <= 60
+        && (data.weightKg is int || data.weightKg is float) && data.weightKg >= 0 && data.weightKg <= 2000
+        && (!('previousWeight' in data) || ((data.previousWeight is int || data.previousWeight is float) && data.previousWeight >= 0 && data.previousWeight <= 2000))
+        && (!('weightHistory' in data) || (data.weightHistory is list && data.weightHistory.size() <= 365 && (data.weightHistory.size() == 0 || data.weightHistory[0] is map)))
+        && (!('reps' in data) || (data.reps is string && data.reps.size() <= 30))
+        && (!('seat' in data) || (data.seat is string && data.seat.size() <= 30))
+        && data.note is string && data.note.size() <= 100
+        && data.updatedAtMs is int && data.updatedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // 1. User Profiles
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        (
+          resource.data.squadId is string &&
+          resource.data.squadId.size() > 0 &&
+          isSquadMember(resource.data.squadId)
+        )
+      );
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (
+          (!('createdAt' in existing()) && (!('createdAt' in incoming()) || incoming().createdAt == request.time)) ||
+          ('createdAt' in existing() && 'createdAt' in incoming() && incoming().createdAt == existing().createdAt)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'nickname', 'avatarUrl', 'squadId',
+          'themeMode', 'accentColor', 'cardDensity', 'fcmToken', 'fcmTokens', 'fcmTokenUpdatedAt', 'bailCount', 'notebookCustomCategories', 'createdAt', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      // 1b. Private Per-User Notebook Subcollection
+      match /notebook/{entryId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(entryId)
+          && request.auth.uid == userId;
+
+        allow list: if isSignedIn()
+          && isValidId(userId)
+          && request.auth.uid == userId
+          && resource.data.uid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(entryId)
+          && request.auth.uid == userId
+          && isValidNotebookEntry(incoming(), userId, entryId)
+          && incoming().createdAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(entryId)
+          && request.auth.uid == userId
+          && isValidNotebookEntry(incoming(), userId, entryId)
+          && incoming().id == existing().id
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'category', 'machineName', 'weightKg', 'previousWeight', 'weightHistory', 'reps', 'seat', 'note', 'updatedAtMs', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(entryId)
+          && request.auth.uid == userId;
+      }
+    }
+
+    // 2. Invite Codes
+    match /inviteCodes/{code} {
+      allow get: if isVerifiedUser() && isValidInviteCode(code);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidInviteCodeDoc(incoming(), code)
+        && getAfter(/databases/$(database)/documents/squads/$(incoming().squadId)).data.inviteCode == code
+        && getAfter(/databases/$(database)/documents/squads/$(incoming().squadId)).data.createdBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // 3. Squads
+    match /squads/{squadId} {
+      allow get: if isSignedIn() && isValidId(squadId) && (
+        request.auth.uid in existing().memberIds || isSquadMember(squadId)
+      );
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberIds;
+
+      allow create: if isVerifiedUser()
+        && isValidId(squadId)
+        && isValidSquad(incoming(), squadId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().memberIds == [request.auth.uid]
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/inviteCodes/$(incoming().inviteCode));
+
+      allow update: if isVerifiedUser()
+        && isValidId(squadId)
+        && isValidSquad(incoming(), squadId)
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().inviteCode == existing().inviteCode
+        && (
+          // Action: Join Squad via Invite Code (up to 4 members)
+          (
+            !(request.auth.uid in existing().memberIds)
+            && existing().memberIds.size() < 4
+            && incoming().memberIds.size() == existing().memberIds.size() + 1
+            && request.auth.uid in incoming().memberIds
+            && incoming().memberIds.hasAll(existing().memberIds)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+            && !exists(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid)).data.inviteCode == existing().inviteCode
+          ) ||
+          // Action: Leave Squad
+          (
+            isSquadMember(squadId)
+            && request.auth.uid in existing().memberIds
+            && !(request.auth.uid in incoming().memberIds)
+            && incoming().memberIds.size() == existing().memberIds.size() - 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          ) ||
+          // Action: Add Custom Muscle
+          (
+            isSquadMember(squadId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customMuscles', 'updatedAt'])
+          ) ||
+          // Action: Save / Update Workout Templates
+          (
+            isSquadMember(squadId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['templates', 'updatedAt'])
+          ) ||
+          // Action: Update Streak (Complete or Undo)
+          (
+            isSquadMember(squadId)
+            && incoming().streakCount >= existing().streakCount - 1
+            && incoming().streakCount <= existing().streakCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['streakCount', 'updatedAt'])
+          ) ||
+          // Action: Rename Squad (Owner only)
+          (
+            isSquadMember(squadId)
+            && existing().createdBy == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+
+      // 4. Squad Members Subcollection
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(squadId) && isValidId(memberId)
+          && (request.auth.uid == memberId || isSquadMember(squadId));
+        allow list: if isSignedIn() && isSquadMember(squadId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidSquadMember(incoming(), memberId)
+          && incoming().joinedAt == request.time
+          && (
+            (
+              incoming().role == 'owner'
+              && !exists(/databases/$(database)/documents/squads/$(squadId))
+              && request.auth.uid in getAfter(/databases/$(database)/documents/squads/$(squadId)).data.memberIds
+              && getAfter(/databases/$(database)/documents/squads/$(squadId)).data.createdBy == request.auth.uid
+            ) || (
+              incoming().role == 'member'
+              && exists(/databases/$(database)/documents/squads/$(squadId))
+              && !(request.auth.uid in get(/databases/$(database)/documents/squads/$(squadId)).data.memberIds)
+              && incoming().inviteCode == get(/databases/$(database)/documents/squads/$(squadId)).data.inviteCode
+              && get(/databases/$(database)/documents/inviteCodes/$(incoming().inviteCode)).data.squadId == squadId
+              && request.auth.uid in getAfter(/databases/$(database)/documents/squads/$(squadId)).data.memberIds
+            )
+          );
+
+        allow update: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isSquadMember(squadId)
+          && isValidSquadMember(incoming(), memberId)
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().role == existing().role
+          && (
+            // Action: Live Status Ping / Auto-Reset
+            incoming().diff(existing()).affectedKeys().hasOnly(['liveStatus', 'liveStatusDayKey', 'statusUpdatedAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['liveStatus', 'liveStatusDayKey', 'updatedAt']) ||
+            // Action: Sync Profile Info
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
+            // Action: Increment Last-Minute Bail Count
+            incoming().diff(existing()).affectedKeys().hasOnly(['bailCount', 'updatedAt']) ||
+            // Action: Sync FCM Push Token (and clear any legacy fcmTokens array)
+            incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'fcmTokens', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid;
+      }
+
+      // 5. Weeks Subcollection
+      match /weeks/{weekId} {
+        allow get: if isSignedIn() && isValidId(squadId) && isValidWeekId(weekId) && isSquadMember(squadId);
+        allow list: if isSignedIn() && isSquadMember(squadId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidWeekId(weekId)
+          && isSquadMember(squadId)
+          && isValidWeekDoc(incoming(), squadId, weekId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidWeekId(weekId)
+          && isSquadMember(squadId)
+          && isValidWeekDoc(incoming(), squadId, weekId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['completedMusclesOverride', 'updatedAt']);
+
+        allow delete: if false;
+
+        // 6. Days Subcollection
+        match /days/{dayKey} {
+          allow get: if isSignedIn() && isValidId(squadId) && isValidWeekId(weekId) && isValidDayKey(dayKey) && isSquadMember(squadId);
+          allow list: if isSignedIn() && isSquadMember(squadId);
+
+          allow create: if isVerifiedUser()
+            && isValidId(squadId)
+            && isValidWeekId(weekId)
+            && isValidDayKey(dayKey)
+            && isSquadMember(squadId)
+            && isValidDaySession(incoming(), squadId, weekId, dayKey)
+            && incoming().proposedBy == request.auth.uid
+            && incoming().createdAt == request.time;
+
+          allow update: if isVerifiedUser()
+            && isValidId(squadId)
+            && isValidWeekId(weekId)
+            && isValidDayKey(dayKey)
+            && isSquadMember(squadId)
+            && isValidDaySession(incoming(), squadId, weekId, dayKey)
+            && incoming().createdAt == existing().createdAt
+            && (
+              // Action: Undo Workout Done (reverts completed -> locked_in)
+              (
+                existing().status == 'completed'
+                && incoming().status == 'locked_in'
+                && incoming().proposedBy == existing().proposedBy
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'lastActionBy', 'lastActionByName', 'updatedAt'
+                ])
+              ) ||
+              // Remaining actions require session not already completed
+              (
+                existing().status != 'completed' && (
+                  // Action: Plan / Edit / Retroactive Log / Toggle Rest Day
+                  (
+                    incoming().status in ['proposed', 'unscheduled', 'completed']
+                    && (incoming().proposedBy == existing().proposedBy || incoming().proposedBy == request.auth.uid)
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'muscles', 'time', 'exercises', 'proposedBy', 'proposedByName',
+                      'lastActionBy', 'lastActionByName', 'note', 'confirmedBy', 'isSolo', 'isRestDay', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Counter-Propose Time
+                  (
+                    incoming().status == 'counter_proposed'
+                    && incoming().proposedBy == existing().proposedBy
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'time', 'note', 'lastActionBy', 'lastActionByName', 'confirmedBy', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Lock In or Lift Solo Session
+                  (
+                    incoming().status == 'locked_in'
+                    && incoming().proposedBy == existing().proposedBy
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'confirmedBy', 'isSolo', 'lastActionBy', 'lastActionByName', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Toggle Exercise Checklist or Add Inline Exercise
+                  (
+                    incoming().status == existing().status
+                    && incoming().proposedBy == existing().proposedBy
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'exercises', 'lastActionBy', 'lastActionByName', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Complete Workout
+                  (
+                    incoming().status == 'completed'
+                    && incoming().proposedBy == existing().proposedBy
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'exercises', 'lastActionBy', 'lastActionByName', 'updatedAt'
+                    ])
+                  )
+                )
+              )
+            );
+
+          allow delete: if isVerifiedUser()
+            && isValidId(squadId)
+            && isValidWeekId(weekId)
+            && isValidDayKey(dayKey)
+            && isSquadMember(squadId);
+        }
+      }
+
+      // 7. Activities Subcollection
+      match /activities/{activityId} {
+        allow get: if isSignedIn() && isValidId(squadId) && isValidId(activityId) && isSquadMember(squadId);
+        allow list: if isSignedIn() && isSquadMember(squadId);
+
+        allow create: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidId(activityId)
+          && (isSquadMember(squadId) || (
+            incoming().type == 'joined_squad'
+            && !exists(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/squads/$(squadId)/members/$(request.auth.uid))
+            && request.auth.uid in getAfter(/databases/$(database)/documents/squads/$(squadId)).data.memberIds
+          ))
+          && isValidActivityItem(incoming(), squadId, activityId)
+          && incoming().actorId == request.auth.uid
+          && incoming().createdAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(squadId)
+          && isValidId(activityId)
+          && isSquadMember(squadId)
+          && isValidActivityItem(incoming(), squadId, activityId)
+          && incoming().actorId == existing().actorId
+          && incoming().createdAt == existing().createdAt
+          && (
+            (
+              incoming().createdAtMs == existing().createdAtMs
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readBy'])
+            ) ||
+            (
+              existing().type == 'ping'
+              && existing().actorId == request.auth.uid
+              && incoming().type == 'ping'
+              && incoming().createdAtMs >= existing().createdAtMs
+              && incoming().diff(existing()).affectedKeys().hasOnly(['message', 'readBy', 'createdAtMs'])
+            )
+          );
+
+        allow delete: if false;
+      }
+    }
+  }
+}
